@@ -1,21 +1,21 @@
 {
   "name": "crud-api-web-function",
   "version": "1.0.0",
-  "description": "Users CRUD API (Express + MongoDB) running on AWS Lambda Web Functions",
+  "description": "Users CRUD API (Express + MongoDB) on AWS Lambda Web Functions",
   "type": "module",
   "main": "index.js",
   "engines": { "node": ">=24" },
   "scripts": {
-    "dev": "node --watch index.js",
     "start": "node index.js",
-    "check": "for f in index.js $(find src -name '*.js'); do node --check \"$f\" || exit 1; done && echo OK"
+    "dev": "node --watch index.js",
+    "check": "node --check index.js && for f in $(find src -name '*.js'); do node --check \"$f\" || exit 1; done && echo OK"
   },
   "dependencies": {
     "@aws-sdk/client-ssm": "^3.700.0",
+    "dotenv": "^16.4.5",
     "express": "^4.21.2",
-    "mongoose": "^8.9.0"
-  },
-  "devDependencies": {
-    "dotenv": "^16.4.5"
+    "helmet": "^8.0.0",
+    "mongoose": "^8.9.0",
+    "morgan": "^1.10.0"
   }
 }

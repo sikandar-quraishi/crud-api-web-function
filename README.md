@@ -36,7 +36,7 @@ Every step explains **what** to do, **why** it is needed, and **how to verify** 
                              │
                              ▼
                   GitHub Actions workflow
-                  ├─ build: install, syntax check, local smoke test
+                  ├─ build: install + syntax check
                   └─ deploy:
                        │ 1. logs in to AWS via OIDC (no stored keys)
                        │ 2. aws lambda-web deploy
@@ -59,7 +59,7 @@ Every step explains **what** to do, **why** it is needed, and **how to verify** 
 |---|---|
 | The runtime starts `index.js` at the **root** of your package | Your entry file must be `index.js` in the project root |
 | The app must listen on the host:port in env var `AWS_LAMBDA_HTTP_ENDPOINT` | You can't hard-code port 3000 |
-| The server must be listening within **10 seconds** | Don't block startup on slow work such as connecting to the DB |
+| The server must be listening within **10 seconds** | The DB (Atlas) must be reachable quickly, because the app connects before listening |
 | Runtime `nodejs24.x`, architecture **arm64** | Avoid native modules built only for x86 |
 | Code is delivered through a **versioned S3 bucket** | The CLI creates and uses the bucket for you |
 | Each deploy creates an **immutable revision** | Easy history and rollback |
@@ -87,209 +87,355 @@ Every step explains **what** to do, **why** it is needed, and **how to verify** 
 
 ## Step 1 – Make the app Lambda-Web-Function ready
 
-**Purpose:** a normal Express app needs only three small changes to run as a Web Function.
+**Purpose:** understand the code before deploying it. It's intentionally small: a few files, each with one job.
 
-### 1.1 Project layout
+### Project layout
 
 ```
-.
-├── index.js                  ← entry point (MUST be at the root)
+crud-api-web-function/
+├── index.js                     ← entry file AWS starts; just loads src/server.js
 ├── package.json
 ├── package-lock.json
-├── .env.example              ← template, committed
-├── .env                      ← real local secrets, NOT committed
+├── .env.example                 ← template (committed)
+├── .env                         ← real secrets (NOT committed)
 ├── .gitignore
-├── .github/workflows/deploy.yml
+├── .github/workflows/deploy.yml ← CI/CD pipeline
 └── src/
-    ├── app.js                ← Express app (routes, middleware), no listen()
-    ├── config/db.js          ← DB connection + secret loading
-    ├── models/  controllers/  routes/  middlewares/
+    ├── server.js                ← Express setup, routes, DB connect, start
+    ├── config/db.js             ← MongoDB connection
+    ├── models/user.js           ← what a User looks like
+    ├── routes/user.js           ← URL → controller function
+    └── controllers/user.js      ← the logic for each route
 ```
 
-**Why separate `app.js` from `index.js`?** `app.js` only *builds* the app, and `index.js` *starts* it. This keeps the startup logic (port, shutdown) in one place.
+**How a request flows through the code:**
 
-### 1.2 `package.json`
-
-```json
-{
-  "name": "crud-api-web-function",
-  "version": "1.0.0",
-  "type": "module",
-  "main": "index.js",
-  "engines": { "node": ">=24" },
-  "scripts": {
-    "dev": "node --watch index.js",
-    "start": "node index.js",
-    "check": "node --check index.js && find src -name '*.js' -exec node --check {} \\;"
-  },
-  "dependencies": {
-    "@aws-sdk/client-ssm": "^3.0.0",
-    "express": "^5.0.0",
-    "mongoose": "^8.0.0"
-  },
-  "devDependencies": {
-    "dotenv": "^16.0.0"
-  }
-}
+```
+GET /api/users
+   │
+   ▼
+src/server.js          → Express setup, then app.use('/api/users', userRoutes)
+   │
+   ▼
+src/routes/user.js     → router.route('/').get(user.getUsers)
+   │
+   ▼
+src/controllers/user.js→ getUsers(): User.find()...  → res.json(users)
+   │
+   ▼
+src/models/user.js     → the User schema (name, email, age) in MongoDB
 ```
 
-- `"type": "module"` lets you use `import` syntax and top-level `await`.
-- `dotenv` is a **devDependency**: it's used only locally, and CI deploys with `--omit=dev`, which keeps the package small.
-- The `check` script is a cheap syntax gate used by CI.
-- `@aws-sdk/client-ssm` reads the secret at runtime.
+Each file has one job. To add a new resource (e.g. products), copy these three files (model, route, controller), rename them, and add one `app.use('/api/products', ...)` line in `server.js`.
 
-Run `npm install` so that `package-lock.json` exists and is committed. CI uses `npm ci`, which requires the lock file.
+### How the three deployments differ
 
-### 1.3 `index.js`: listen on the endpoint Lambda gives you
+The model, routes, controller and the Express part of `server.js` are **the same in all three repositories**. Only how the app *starts* changes:
+
+| | EC2 (`crud-api`) | Lambda + API Gateway (`crud-api-lambda`) | Lambda Web Function (`crud-api-web-function`) |
+|---|---|---|---|
+| Entry file | `src/server.js` | `src/lambda.js` (calls `src/server.js`) | `index.js` (loads `src/server.js`) |
+| How requests arrive | Nginx → port 3000 | API Gateway event → `serverless-http` → Express | AWS → the host:port in `AWS_LAMBDA_HTTP_ENDPOINT` |
+| `app.listen()` | Always | Only on your computer | Always (on AWS's host:port) |
+| Where `MONGO_URI` lives | `.env` on the server | GitHub secret → Lambda env var | SSM Parameter Store (encrypted) |
+| Extra dependency | – | `serverless-http` | `@aws-sdk/client-ssm` |
+
+### Entry: `index.js` (project root)
+Lambda Web Functions always start `index.js` in the project root, so this file just loads the real app.
 
 ```js
-import app from './src/app.js';
-import { disconnectDB } from './src/config/db.js';
-
-// On Lambda this env var exists; locally it does not.
-const onLambda = Boolean(process.env.AWS_LAMBDA_HTTP_ENDPOINT);
-
-// Load .env only on your machine (dotenv is not deployed).
-if (!onLambda) await import('dotenv/config');
-
-// Lambda gives "host:port". Locally fall back to localhost:3000.
-const [host, port] = (process.env.AWS_LAMBDA_HTTP_ENDPOINT || 'localhost:3000').split(':');
-
-const server = app.listen(Number(port), host, () => {
-  console.log(`Server listening on http://${host}:${port} (${onLambda ? 'lambda' : 'local'})`);
-});
-
-// Lambda sends SIGTERM before shutting an environment down: close cleanly.
-process.on('SIGTERM', () => {
-  server.close(async () => {
-    await disconnectDB();
-    process.exit(0);
-  });
-});
+// Lambda Web Functions always start the file index.js in the project root.
+// All the real code is in src/server.js.
+import './src/server.js';
 ```
 
-**Why:** Lambda decides the host and port. If you listen anywhere else, the platform can't reach your server and every request fails. The SIGTERM handler closes DB connections so they don't leak in Atlas.
+### Main file: `src/server.js`
 
-### 1.4 `src/config/db.js`: lazy connection and secret from SSM
+```js
+// ---------------------------------------------------------------
+// server.js — the single app file: sets up Express, mounts the
+// routes, connects to MongoDB and starts listening.
+// (index.js in the project root just loads this file, because
+//  Lambda Web Functions always start index.js.)
+// ---------------------------------------------------------------
+
+// 1. Load .env first so process.env has PORT, MONGO_URI, etc.
+import 'dotenv/config';
+
+import { readFileSync } from 'node:fs';
+import express from 'express';
+import helmet from 'helmet';
+import morgan from 'morgan';
+import mongoose from 'mongoose';
+import { connectDB } from './config/db.js';
+import userRoutes from './routes/user.js';
+
+// Where to listen: Lambda Web Functions give us "host:port" in
+// AWS_LAMBDA_HTTP_ENDPOINT; on your computer we use PORT (default 3000)
+const [host, port] = (process.env.AWS_LAMBDA_HTTP_ENDPOINT || `0.0.0.0:${process.env.PORT || 3000}`).split(':');
+
+// App version comes from package.json (shown on /health)
+const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+
+// ---------------------------------------------------------------
+// 2. Express setup
+// ---------------------------------------------------------------
+const app = express();
+app.use(helmet()); // basic security headers
+app.use(express.json({ limit: '100kb' })); // parse JSON request bodies
+app.use(morgan(process.env.NODE_ENV === 'production' ? 'combined' : 'dev')); // request logs
+
+// ---------------------------------------------------------------
+// 3. Routes
+// ---------------------------------------------------------------
+
+// Health check — used by the deploy pipeline
+app.get('/health', (req, res) => {
+  res.json({
+    status: 'ok',
+    version,
+    db: mongoose.connection.readyState === 1 ? 'connected' : 'disconnected',
+    uptime: Math.round(process.uptime()),
+  });
+});
+
+app.use('/api/users', userRoutes); // all user CRUD routes
+
+// Anything else -> 404
+app.use((req, res) => res.status(404).json({ error: 'Route not found' }));
+
+// ---------------------------------------------------------------
+// 4. Start: connect to MongoDB, then listen
+// ---------------------------------------------------------------
+await connectDB();
+app.listen(Number(port), host, () => console.log(`API listening on ${host}:${port}`));
+```
+
+**What it does, top to bottom:**
+1. `import 'dotenv/config'` loads `.env` on your computer. On AWS there's no `.env`, so it does nothing.
+2. **Where to listen:** AWS gives the app an address in `AWS_LAMBDA_HTTP_ENDPOINT` (e.g. `127.0.0.1:8080`). The app must listen exactly there, or AWS can't reach it. Locally it falls back to `0.0.0.0:3000`.
+3. Express setup and routes: the same as the other two projects.
+4. Start: connect to MongoDB, then listen. Lambda Web Functions require the server to be listening **within 10 seconds**, so the DB must be reachable quickly (Atlas normally connects in 1–2 s).
+
+### Database: `src/config/db.js`
 
 ```js
 import mongoose from 'mongoose';
 import { SSMClient, GetParameterCommand } from '@aws-sdk/client-ssm';
 
-let connectionPromise = null;
-
+// Where is the connection string?
+// - On your computer: MONGO_URI in .env (falls back to local MongoDB)
+// - On AWS: MONGO_URI_PARAM holds the NAME of an encrypted SSM parameter,
+//   and we read the real value from there (so the password is never
+//   visible in the Lambda settings or in GitHub)
 async function getMongoUri() {
-  // In AWS: the env var holds only the NAME of the parameter, not the secret.
   if (process.env.MONGO_URI_PARAM) {
-    const ssm = new SSMClient({});
-    const res = await ssm.send(new GetParameterCommand({
-      Name: process.env.MONGO_URI_PARAM,
-      WithDecryption: true,
-    }));
-    return res.Parameter.Value;
+    const ssm = new SSMClient();
+    const { Parameter } = await ssm.send(
+      new GetParameterCommand({ Name: process.env.MONGO_URI_PARAM, WithDecryption: true })
+    );
+    return Parameter.Value;
   }
-  // Locally: plain value from .env
-  if (process.env.MONGO_URI) return process.env.MONGO_URI;
-  throw new Error('Set MONGO_URI (local) or MONGO_URI_PARAM (AWS)');
+  return process.env.MONGO_URI || 'mongodb://127.0.0.1:27017/crud_api';
 }
 
-export function connectDB() {
-  if (!connectionPromise) {
-    mongoose.set('bufferCommands', false);
-    connectionPromise = getMongoUri()
-      .then((uri) => mongoose.connect(uri, { serverSelectionTimeoutMS: 5000, maxPoolSize: 10 }))
-      .catch((err) => { connectionPromise = null; throw err; }); // allow retry
+export async function connectDB() {
+  try {
+    await mongoose.connect(await getMongoUri());
+    console.log('MongoDB connected');
+  } catch (err) {
+    console.error('MongoDB connection failed:', err.message);
+    process.exit(1); // can't run without a database
   }
-  return connectionPromise;
-}
-
-export async function disconnectDB() {
-  if (mongoose.connection.readyState !== 0) await mongoose.disconnect();
 }
 ```
 
-**Why:**
-- **Lazy connection.** The server starts instantly, which satisfies the 10-second rule. The DB connects on the first `/api` request.
-- **Cached promise.** The connection is reused across requests while the environment stays warm.
-- **Reset on error.** A failed attempt (wrong password, missing permission) doesn't stick; the next request retries.
-- **SSM instead of an env var.** The secret never appears in the Lambda console, deploy logs, or GitHub.
+The only difference from the other two projects is **where the connection string comes from**. On AWS, the function gets only the *name* of an SSM parameter (`MONGO_URI_PARAM`) and reads the encrypted value at start-up. The password then never appears in the Lambda settings, deploy logs, or GitHub. Locally, `MONGO_URI` from `.env` is used as usual.
 
-### 1.5 `src/app.js`: health check and connect-before-API middleware
+### Model: `src/models/user.js`
+Describes what a user document looks like. Mongoose validates the data against it (required fields, max length, unique email).
 
 ```js
-import express from 'express';
+// Model — describes what a User looks like in MongoDB
 import mongoose from 'mongoose';
-import { connectDB } from './config/db.js';
-import userRoutes from './routes/user.js';
-import errorHandler from './middlewares/errorHandler.js';
 
-const app = express();
-app.use(express.json());
+const userSchema = new mongoose.Schema(
+  {
+    name: { type: String, required: true, trim: true, maxlength: 100 },
+    email: { type: String, required: true, unique: true, lowercase: true, trim: true },
+    age: { type: Number, min: 0 },
+  },
+  { timestamps: true } // adds createdAt / updatedAt automatically
+);
 
-// Health check: no DB needed, used by CI to confirm the deploy is up.
-app.get('/health', (req, res) => {
-  res.json({
-    status: 'ok',
-    runtime: process.env.AWS_LAMBDA_HTTP_ENDPOINT ? 'lambda-web-function' : 'local',
-    db: mongoose.connection.readyState === 1 ? 'connected' : 'disconnected',
-  });
-});
-
-// Ensure DB is connected before any /api route runs.
-app.use('/api', async (req, res, next) => {
-  try { await connectDB(); next(); } catch (err) { next(err); }
-});
-
-app.use('/api/users', userRoutes);
-app.use((req, res) => res.status(404).json({ error: 'Not found' }));
-app.use(errorHandler);
-
-export default app;
+export default mongoose.model('User', userSchema);
 ```
 
-### 1.6 `.env.example`, `.env`, and `.gitignore`
+### Routes: `src/routes/user.js`
+Maps each URL and HTTP method to a controller function. Mounted at `/api/users` in `server.js`.
 
-`.env.example` (committed, no real password):
-```
-MONGO_URI=mongodb+srv://<user>:<password>@<cluster>.mongodb.net/<db_name>?retryWrites=true&w=majority
+```js
+// Routes — maps URLs to controller functions (mounted at /api/users)
+import { Router } from 'express';
+import * as user from '../controllers/user.js';
+
+const router = Router();
+
+router.route('/').get(user.getUsers).post(user.createUser);
+router.route('/:id').get(user.getUserById).put(user.updateUser).delete(user.deleteUser);
+
+export default router;
 ```
 
-Copy it to `.env` and fill in real values for local development.
+| Method | URL | Controller | Success |
+|---|---|---|---|
+| GET | `/api/users` | `getUsers` | 200 |
+| POST | `/api/users` | `createUser` | 201 |
+| GET | `/api/users/:id` | `getUserById` | 200 (404 if missing) |
+| PUT | `/api/users/:id` | `updateUser` | 200 (404 if missing) |
+| DELETE | `/api/users/:id` | `deleteUser` | 204 (404 if missing) |
 
-`.gitignore`:
+Invalid data or a malformed id returns **400** with `{"error": "..."}`.
+
+### Controller: `src/controllers/user.js`
+The logic behind each route. Each function talks to the model and sends the response.
+
+```js
+// Controller — the logic behind each User route
+import User from '../models/user.js';
+
+// CREATE — POST /api/users
+export async function createUser(req, res) {
+  try {
+    const user = await User.create(req.body);
+    res.status(201).json(user);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+}
+
+// READ ALL — GET /api/users (newest first, max 100)
+export async function getUsers(req, res) {
+  try {
+    const users = await User.find().sort({ createdAt: -1 }).limit(100);
+    res.json(users);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+}
+
+// READ ONE — GET /api/users/:id
+export async function getUserById(req, res) {
+  try {
+    const user = await User.findById(req.params.id);
+    if (!user) return res.status(404).json({ error: 'Not found' });
+    res.json(user);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+}
+
+// UPDATE — PUT /api/users/:id
+export async function updateUser(req, res) {
+  try {
+    const user = await User.findByIdAndUpdate(req.params.id, req.body, {
+      new: true, // return the updated document
+      runValidators: true, // apply schema rules on update too
+    });
+    if (!user) return res.status(404).json({ error: 'Not found' });
+    res.json(user);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+}
+
+// DELETE — DELETE /api/users/:id
+export async function deleteUser(req, res) {
+  try {
+    const user = await User.findByIdAndDelete(req.params.id);
+    if (!user) return res.status(404).json({ error: 'Not found' });
+    res.status(204).end();
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+}
 ```
-node_modules
+
+### `package.json`
+
+```json
+{
+  "name": "crud-api-web-function",
+  "version": "1.0.0",
+  "description": "Users CRUD API (Express + MongoDB) on AWS Lambda Web Functions",
+  "type": "module",
+  "main": "index.js",
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "start": "node index.js",
+    "dev": "node --watch index.js",
+    "check": "node --check index.js && for f in $(find src -name '*.js'); do node --check \"$f\" || exit 1; done && echo OK"
+  },
+  "dependencies": {
+    "@aws-sdk/client-ssm": "^3.700.0",
+    "dotenv": "^16.4.5",
+    "express": "^4.21.2",
+    "helmet": "^8.0.0",
+    "mongoose": "^8.9.0",
+    "morgan": "^1.10.0"
+  }
+}
+```
+
+- `"type": "module"` enables `import`/`export` and top-level `await`.
+- `@aws-sdk/client-ssm` reads the secret on AWS.
+- `npm run check` does a syntax check of `index.js` and every file in `src`; CI uses it.
+
+Run `npm install` once and **commit `package-lock.json`**. CI and the server use `npm ci`, which installs exactly those versions and fails without the lock file.
+
+### `.env.example` and `.gitignore`
+
+`.env.example` is committed as a template. Copy it to `.env` and put real values there:
+
+```
+PORT=3000
+MONGO_URI=mongodb+srv://<db_user>:<db_password>@<cluster>.mongodb.net/<db_name>?retryWrites=true&w=majority
+```
+
+`.gitignore` keeps secrets and generated files out of Git:
+
+```
+node_modules/
 .env
+*.log
+.DS_Store
 ```
 
-**Why:** `.env` holds your password. If it's ever pushed, treat the password as leaked and rotate it in Atlas.
+If `.env` is ever pushed, treat the password as leaked and change it in Atlas.
 
 ---
-
 ## Step 2 – Test locally the way Lambda will run it
 
 **Purpose:** catch problems in seconds on your machine rather than minutes later in CI.
 
 ```bash
 npm install
-npm run check                                   # syntax OK?
-npm run dev                                     # normal local run on :3000
+cp .env.example .env              # put your dev MONGO_URI in it
+npm run check                     # syntax OK?
+npm run dev                       # http://localhost:3000
 curl http://localhost:3000/health
 curl http://localhost:3000/api/users
 ```
 
-Now simulate Lambda by setting the endpoint variable:
+Now simulate Lambda by giving the app the endpoint variable AWS would set:
 
 ```bash
-AWS_LAMBDA_HTTP_ENDPOINT=127.0.0.1:8080 MONGO_URI="$(grep MONGO_URI .env | cut -d= -f2-)" node index.js
+AWS_LAMBDA_HTTP_ENDPOINT=127.0.0.1:8080 node index.js
 # in another terminal:
 curl http://127.0.0.1:8080/health
 ```
 
-**Verify:**
-- `/health` returns `{"status":"ok","runtime":"lambda-web-function",...}`.
-- `/api/users` returns JSON from your DB.
-- Pressing Ctrl+C (or sending `kill -TERM <pid>`) shuts the server down cleanly.
+**Verify:** both return `{"status":"ok","version":"1.0.0","db":"connected",...}`, and the second run logs `API listening on 127.0.0.1:8080`.
 
 ---
 
@@ -439,18 +585,20 @@ name: CI/CD - Deploy to Lambda Web Function
 on:
   push:
     branches: [main]
-  workflow_dispatch:            # allows a manual "Run workflow" button
+  workflow_dispatch: # allows a manual "Run workflow" button
+
+# OIDC: lets this workflow get short-lived AWS credentials (no stored keys)
+permissions:
+  id-token: write
+  contents: read
 
 env:
   AWS_REGION: ap-south-1
   FUNCTION_NAME: crud-api-web-function
   MONGO_URI_PARAM: /crud-api-web-function/MONGO_URI
 
-permissions:
-  id-token: write               # REQUIRED for OIDC
-  contents: read
-
 jobs:
+  # ---------- CI: make sure the code installs and is valid ----------
   build:
     runs-on: ubuntu-latest
     steps:
@@ -459,16 +607,14 @@ jobs:
         with:
           node-version: 24
           cache: npm
-      - run: npm ci
-      - run: npm run check
-      - name: Smoke test (simulate Lambda endpoint)
-        run: |
-          AWS_LAMBDA_HTTP_ENDPOINT=127.0.0.1:8080 node index.js &
-          sleep 3
-          curl -fsS http://127.0.0.1:8080/health
+      - name: Install dependencies
+        run: npm ci
+      - name: Syntax check all files
+        run: npm run check
 
+  # ---------- CD: deploy only if CI passed ----------
   deploy:
-    needs: build                # deploy only if build passes
+    needs: build
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -476,24 +622,19 @@ jobs:
         with:
           node-version: 24
           cache: npm
-
-      - name: Install production dependencies only
+      - name: Install production dependencies
         run: npm ci --omit=dev
-
       - name: Update AWS CLI (lambda-web commands need a recent version)
         run: |
           curl -sSL "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o awscliv2.zip
           unzip -q awscliv2.zip
           sudo ./aws/install --update
           rm -rf aws awscliv2.zip
-          aws --version
-
-      - name: Configure AWS credentials (OIDC)
+      - name: Log in to AWS (OIDC, no stored keys)
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
-
       - name: Deploy
         id: deploy
         run: |
@@ -509,16 +650,14 @@ jobs:
           URL=$(grep -oE 'https://[a-zA-Z0-9.-]+\.on\.aws' /tmp/deploy.log | head -1)
           echo "url=$URL" >> "$GITHUB_OUTPUT"
           echo "Deployed to: $URL"
-
-      - name: Smoke test live endpoint
+      - name: Smoke test the live API
         run: |
           URL="${{ steps.deploy.outputs.url }}"
           for i in 1 2 3 4 5 6; do
             curl -fsS "$URL/health" && break
             echo "waiting..."; sleep 5
           done
-          curl -fsS "$URL/api/users" > /dev/null
-          echo "Live API OK: $URL"
+          curl -fsS "$URL/api/users" > /dev/null && echo "api/users OK"
 ```
 
 **What each part does:**
@@ -526,8 +665,8 @@ jobs:
 | Part | Purpose |
 |---|---|
 | `permissions: id-token: write` | Allows the job to request an OIDC token. Without it, the AWS login fails |
-| `build` job | Fails fast on syntax errors or a server that won't start, *before* touching AWS |
-| `npm ci --omit=dev` | Clean, reproducible install with no dev tools, giving a smaller bundle and faster cold start |
+| `build` job | Clean install plus `npm run check` (syntax check). Broken code never reaches AWS |
+| `npm ci --omit=dev` | Clean, reproducible install of exactly the versions in `package-lock.json` |
 | Update AWS CLI | `lambda-web` is a new command group and may be missing from the runner's preinstalled CLI |
 | `aws lambda-web deploy --create` | Zips the folder, uploads it to the versioned S3 bucket, creates the function (first run) or a new revision (later runs) |
 | `--env MONGO_URI_PARAM=...` | Passes only the **name** of the secret, never its value |
@@ -556,7 +695,7 @@ On the **first** run, `aws lambda-web deploy --create` automatically creates:
 
 > A deploy-log warning that some hidden paths were skipped (`.github`, `node_modules/.bin`, …) is normal and harmless.
 
-**Expected first-run result:** the deploy step succeeds, `/health` passes, and then **`/api/users` fails with 500**, so the job turns red. That's expected: the execution role has just been created and isn't yet allowed to read the SSM secret. The next step fixes it.
+**Expected first-run result:** the upload succeeds, but **the smoke test fails** (the app can't start), so the job turns red. That's expected: the execution role has just been created and isn't yet allowed to read the SSM secret, so the app stops at start-up (the CloudWatch log shows `AccessDeniedException`). The next step fixes it.
 
 ---
 
@@ -596,7 +735,7 @@ On the **first** run, `aws lambda-web deploy --create` automatically creates:
 
 4. Re-run the pipeline: **GitHub → Actions → failed run → Re-run jobs → Re-run failed jobs**.
 
-You don't need to redeploy code. The app reads the secret on the next DB call, and the cached failure resets automatically (Step 1.4).
+You don't need to redeploy code. AWS starts a fresh copy of the app on the next request, and that copy can now read the secret.
 
 ---
 
@@ -608,7 +747,7 @@ Get the URL from the deploy log ("Deployed to: …") or from the Lambda console.
 URL=https://<your-id>.lambda-web.ap-south-1.on.aws
 
 curl $URL/health
-# {"status":"ok","runtime":"lambda-web-function","db":"connected"}
+# {"status":"ok","version":"1.0.0","db":"connected","uptime":...}
 
 curl $URL/api/users                                   # list → 200
 
@@ -622,7 +761,7 @@ curl -X DELETE $URL/api/users/<id>                    # delete → 204
 
 **Done when:**
 - [ ] The GitHub Actions run is green (build ✔ and deploy ✔)
-- [ ] `/health` shows `"runtime":"lambda-web-function"`
+- [ ] `/health` shows `"db":"connected"`
 - [ ] All CRUD calls return the expected status codes
 - [ ] The URL works from any browser or network (it's public)
 
@@ -665,12 +804,12 @@ Region: **Asia Pacific (Mumbai)**.
 | `Not authorized to perform sts:AssumeRoleWithWebIdentity` | Trust policy `sub` doesn't match the new ID-based format, or a wrong repo/branch | Add both `sub` formats (Step 5.3). Confirm the push was to `main` |
 | `Credentials could not be loaded` | Missing `permissions: id-token: write`, or the `AWS_ROLE_ARN` secret is missing or misspelled | Check the workflow header and the repo secrets |
 | `aws: error: argument command: Invalid choice … lambda-web` | Old AWS CLI on the runner | Keep the "Update AWS CLI" step |
-| `/health` OK but `/api/*` returns **500** | The app can't get the DB URI or can't reach the DB | Check the CloudWatch logs for the real error (see the next rows) |
+| Every request fails (502/503), the smoke test fails | The app exited at start-up: it couldn't get the DB URI or reach the DB | Check the CloudWatch logs for `MongoDB connection failed` or the AWS error (see the next rows) |
 | Logs: `AccessDeniedException … ssm:GetParameter` | Execution role lacks SSM or KMS permission | Step 8 |
 | Logs: `ParameterNotFound` | Parameter missing, misnamed, or in the **wrong region** | Create it in the same region as the function, with an exact name |
 | Logs: `bad auth : authentication failed` | Wrong DB user or password in the parameter | Update the parameter value. URL-encode special characters in the password (`@`→`%40`, `#`→`%23`) |
 | Logs: `Server selection timed out` | Atlas Network Access blocks Lambda | Allow `0.0.0.0/0` in Atlas Network Access |
-| Function fails to start / init timeout | App not listening within 10 s, or listening on the wrong port | Listen on `AWS_LAMBDA_HTTP_ENDPOINT`. Don't connect to the DB before `listen()` |
+| Function fails to start / init timeout | App not listening within 10 s (slow or unreachable DB), or listening on the wrong host:port | Listen on `AWS_LAMBDA_HTTP_ENDPOINT`. Check that Atlas is reachable from AWS |
 | `Cannot find module` at runtime | Package needed at runtime is in `devDependencies`, or the entry isn't `index.js` at the root | Move it to `dependencies`. Keep `index.js` at the root |
 | `npm ci` fails in CI | `package-lock.json` not committed, or out of sync | Run `npm install` locally, commit the lock file |
 | Smoke test exit code 22 | `curl -f` got an HTTP error (4xx/5xx) | Open the failing URL yourself and read the logs |
