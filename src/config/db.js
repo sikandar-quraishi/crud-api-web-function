@@ -1,34 +1,28 @@
-// MongoDB connection, opened once per execution environment and reused.
-// On AWS, the connection string is read from SSM Parameter Store (encrypted),
-// named by MONGO_URI_PARAM. Locally, it comes from MONGO_URI in .env.
 import mongoose from 'mongoose';
 import { SSMClient, GetParameterCommand } from '@aws-sdk/client-ssm';
 
-let connection = null;
-
+// Where is the connection string?
+// - On your computer: MONGO_URI in .env (falls back to local MongoDB)
+// - On AWS: MONGO_URI_PARAM holds the NAME of an encrypted SSM parameter,
+//   and we read the real value from there (so the password is never
+//   visible in the Lambda settings or in GitHub)
 async function getMongoUri() {
-  const paramName = process.env.MONGO_URI_PARAM;
-  if (paramName) {
-    const ssm = new SSMClient({});
-    const out = await ssm.send(new GetParameterCommand({ Name: paramName, WithDecryption: true }));
-    return out.Parameter.Value;
+  if (process.env.MONGO_URI_PARAM) {
+    const ssm = new SSMClient();
+    const { Parameter } = await ssm.send(
+      new GetParameterCommand({ Name: process.env.MONGO_URI_PARAM, WithDecryption: true })
+    );
+    return Parameter.Value;
   }
-  if (process.env.MONGO_URI) return process.env.MONGO_URI;
-  throw new Error('Set MONGO_URI (local) or MONGO_URI_PARAM (AWS)');
+  return process.env.MONGO_URI || 'mongodb://127.0.0.1:27017/crud_api';
 }
 
 export async function connectDB() {
-  if (connection) return connection;
-  mongoose.set('bufferCommands', false); // fail fast instead of hanging
-  connection = getMongoUri()
-    .then((uri) => mongoose.connect(uri, { serverSelectionTimeoutMS: 5000, maxPoolSize: 10 }))
-    .catch((err) => {
-      connection = null; // allow a retry on the next request
-      throw err;
-    });
-  return connection;
-}
-
-export async function disconnectDB() {
-  if (mongoose.connection.readyState !== 0) await mongoose.disconnect();
+  try {
+    await mongoose.connect(await getMongoUri());
+    console.log('MongoDB connected');
+  } catch (err) {
+    console.error('MongoDB connection failed:', err.message);
+    process.exit(1); // can't run without a database
+  }
 }
