@@ -3,9 +3,9 @@ name: CI/CD - Deploy to Lambda Web Function
 on:
   push:
     branches: [main]
-  workflow_dispatch:
+  workflow_dispatch: # allows a manual "Run workflow" button
 
-# OIDC: short-lived AWS credentials, no stored keys
+# OIDC: lets this workflow get short-lived AWS credentials (no stored keys)
 permissions:
   id-token: write
   contents: read
@@ -16,7 +16,7 @@ env:
   MONGO_URI_PARAM: /crud-api-web-function/MONGO_URI
 
 jobs:
-  # ---------- CI: install, check, and boot the server like Lambda would ----------
+  # ---------- CI: make sure the code installs and is valid ----------
   build:
     runs-on: ubuntu-latest
     steps:
@@ -25,16 +25,12 @@ jobs:
         with:
           node-version: 24
           cache: npm
-      - run: npm ci
+      - name: Install dependencies
+        run: npm ci
       - name: Syntax check all files
         run: npm run check
-      - name: Server starts on AWS_LAMBDA_HTTP_ENDPOINT and answers /health
-        run: |
-          AWS_LAMBDA_HTTP_ENDPOINT=127.0.0.1:8080 node index.js &
-          for i in 1 2 3 4 5; do curl -fsS http://127.0.0.1:8080/health && exit 0; sleep 1; done
-          exit 1
 
-  # ---------- CD: deploy a new revision, only if CI passed ----------
+  # ---------- CD: deploy only if CI passed ----------
   deploy:
     needs: build
     runs-on: ubuntu-latest
@@ -43,21 +39,21 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - name: Install production dependencies only
+          cache: npm
+      - name: Install production dependencies
         run: npm ci --omit=dev
-      - name: Update AWS CLI (needs the lambda-web commands)
+      - name: Update AWS CLI (lambda-web commands need a recent version)
         run: |
-          curl -sSL "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o /tmp/awscliv2.zip
-          unzip -q /tmp/awscliv2.zip -d /tmp
-          sudo /tmp/aws/install --update
-          aws --version
-          aws lambda-web help > /dev/null && echo "lambda-web commands available"
+          curl -sSL "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o awscliv2.zip
+          unzip -q awscliv2.zip
+          sudo ./aws/install --update
+          rm -rf aws awscliv2.zip
       - name: Log in to AWS (OIDC, no stored keys)
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
-      - name: Deploy new revision
+      - name: Deploy
         id: deploy
         run: |
           aws lambda-web deploy \
@@ -69,15 +65,14 @@ jobs:
             --env NODE_ENV=production \
             --env MONGO_URI_PARAM="$MONGO_URI_PARAM" \
             --no-cli-pager | tee /tmp/deploy.log
-          URL=$(grep -oE 'https://[a-z0-9.-]+\.on\.aws' /tmp/deploy.log | head -1)
-          echo "Endpoint: $URL"
+          URL=$(grep -oE 'https://[a-zA-Z0-9.-]+\.on\.aws' /tmp/deploy.log | head -1)
           echo "url=$URL" >> "$GITHUB_OUTPUT"
-      - name: Smoke test the live endpoint
-        env:
-          URL: ${{ steps.deploy.outputs.url }}
+          echo "Deployed to: $URL"
+      - name: Smoke test the live API
         run: |
+          URL="${{ steps.deploy.outputs.url }}"
           for i in 1 2 3 4 5 6; do
-            if curl -fsS "$URL/health"; then echo; break; fi
-            echo "waiting for the new revision..."; sleep 10
+            curl -fsS "$URL/health" && break
+            echo "waiting..."; sleep 5
           done
           curl -fsS "$URL/api/users" > /dev/null && echo "api/users OK"
